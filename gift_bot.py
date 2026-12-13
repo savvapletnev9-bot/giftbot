@@ -196,22 +196,41 @@ async def cloud_saver_loop() -> None:
 
 
 # ---------- работа с подарками ----------
+def _gift_emojis(g) -> list:
+    """Эмодзи, к которым привязан стикер подарка (из любых атрибутов с полем alt)."""
+    alts = []
+    for a in (getattr(getattr(g, "sticker", None), "attributes", None) or []):
+        alt = getattr(a, "alt", None)
+        if alt:
+            alts.append(alt.replace("\ufe0f", ""))
+    return alts
+
+
 async def load_gift_ids() -> None:
     """Находит в каталоге Telegram id нужных подарков по эмодзи и цене."""
     res = await client(functions.payments.GetStarGiftsRequest(hash=0))
+    catalog = []
+    for g in getattr(res, "gifts", []) or []:
+        price = getattr(g, "stars", None)
+        if price is None or getattr(g, "sold_out", False) or getattr(g, "limited", False):
+            continue
+        catalog.append((g.id, price, _gift_emojis(g)))
+    log.info("Каталог обычных подарков: %s",
+             ", ".join(f"{p}⭐ {''.join(a) or '?'}" for _, p, a in catalog))
+
+    used = set()
     for emoji, price, _, name in GIFTS:
-        for g in res.gifts:
-            if getattr(g, "stars", None) != price or getattr(g, "limited", False):
-                continue
-            alts = [a.alt or "" for a in getattr(g.sticker, "attributes", [])
-                    if isinstance(a, types.DocumentAttributeSticker)]
-            if any(emoji in alt for alt in alts):
-                gift_ids[emoji] = g.id
-                break
-        if emoji in gift_ids:
-            log.info("Подарок %s %s (%s ⭐) -> id %s", emoji, name, price, gift_ids[emoji])
+        want = emoji.replace("\ufe0f", "")
+        same_price = [c for c in catalog if c[1] == price and c[0] not in used]
+        exact = [c for c in same_price if any(want in a for a in c[2])]
+        chosen = (exact or same_price or [None])[0]
+        if chosen:
+            gift_ids[emoji] = chosen[0]
+            used.add(chosen[0])
+            how = "" if exact else " (такого эмодзи нет — беру другой подарок за ту же цену)"
+            log.info("Подарок %s %s (%s ⭐) -> id %s%s", emoji, name, price, chosen[0], how)
         else:
-            log.warning("Не нашёл подарок %s за %s ⭐ — он не будет выпадать", emoji, price)
+            log.warning("Нет обычных подарков за %s ⭐ — %s не будет выпадать", price, name)
 
 
 def pick_gift(bank: float):
