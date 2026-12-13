@@ -323,7 +323,7 @@ async def on_message(event):
 last_stats_reply = 0.0
 
 
-@client.on(events.NewMessage(chats=CHAT, incoming=True))
+@client.on(events.NewMessage(chats=CHAT))  # и от участников, и от тебя самого
 async def on_stats(event):
     """Команда /подарки — показывает, сколько подарков выдано. Для доверия людей."""
     global last_stats_reply
