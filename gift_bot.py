@@ -23,7 +23,7 @@ import os
 import random
 import sys
 import time
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 from telethon import TelegramClient, events, functions, types
 from telethon.errors import RPCError
@@ -50,11 +50,15 @@ START_BANK = 150       # стартовые звёзды в копилке дл�
 # --- подарки: (эмодзи, цена в звёздах, вес редкости, название в ответе) ---
 # Чем больше вес — тем чаще выпадает. Шампанское и алмаз — редкие.
 GIFTS = [
-    ("🧸", 15,  60, "Мишка"),
-    ("🌹", 25,  30, "Роза"),
-    ("🍾", 50,   7, "Шампанское"),
-    ("💎", 100,  3, "Алмаз"),
+    ("🧸", 15,  43, "Мишка"),
+    ("💝", 15,  42, "Сердечко"),
+    ("🌹", 25,  10, "Роза"),
+    ("🍾", 50,   3, "Шампанское"),
+    ("💎", 100,  2, "Алмаз"),
 ]
+
+# Редкие подарки: каждый выпадает не чаще одного раза за N дней (остальное время — мишки)
+RARE_COOLDOWN_DAYS = {"🌹": 7, "🍾": 7, "💎": 7}
 
 # --- подписи к подарку: выбирается случайно, None = без подписи ---
 COMMENTS = [None, None, "дефаю", "другу", "от #мойчат 🖤", "залутал 😎"]
@@ -86,11 +90,19 @@ PREMIUM_EMOJI = {
     "🌹": 0,
     "🍾": 0,
     "💎": 0,
+    "💝": 0,
 }
 STATE_FILE = "gift_state.json"
+PAUSE_TEXT = "⏸ Подарки ненадолго на паузе — скоро пополню звёзды и продолжим 🎁"
 
 # --- открытая статистика (чтобы люди видели, что подарки реально выдаются) ---
 STATS_COMMANDS = ("/подарки", "!подарки", "/stats")
+TOP_COMMANDS = ("/топ", "!топ", "/top")
+
+# --- отчёты и управление ---
+TZ_HOURS = 10              # твой часовой пояс (Владивосток = UTC+10)
+DAILY_REPORT_HOUR = 23     # во сколько присылать дневной отчёт в «Избранное»
+UNPAUSE_TEXT = "▶️ Подарки снова в игре! Пишите — и залутайте 🎁"
 STATS_COOLDOWN_SEC = 60    # отвечать на команду не чаще раза в минуту
 # =========================================================
 
@@ -110,6 +122,7 @@ SESSION_STRING = (os.environ.get("SESSION_STRING") or SESSION_STRING).strip()
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 log = logging.getLogger("giftbot")
+logging.getLogger("telethon").setLevel(logging.WARNING)  # убираем служебный шум из логов
 
 client = TelegramClient(StringSession(SESSION_STRING) if SESSION_STRING else SESSION,
                         API_ID, API_HASH)
@@ -124,9 +137,16 @@ state_msg_id = None
 cloud_dirty = False
 
 
+TZ = timezone(timedelta(hours=TZ_HOURS))
+
+
+def today() -> str:
+    return datetime.now(TZ).strftime("%Y-%m-%d")
+
+
 def default_state() -> dict:
     return {"bank": START_BANK, "income": 0, "spent": 0, "gifts": 0,
-            "day": str(date.today()), "day_count": 0, "last_win": {},
+            "day": today(), "day_count": 0, "last_win": {},
             "premium": {}, "updated": 0}
 
 
@@ -160,6 +180,10 @@ def save_state() -> None:
     else:
         limit = time.time() - USER_COOLDOWN_HOURS * 3600
         state["last_win"] = {k: v for k, v in state["last_win"].items() if v > limit}
+    winners = state.get("winners", {})
+    if len(winners) > 30:  # держим только топ-30, чтобы состояние влезало в одно сообщение
+        top = sorted(winners.items(), key=lambda kv: kv[1]["stars"], reverse=True)[:30]
+        state["winners"] = dict(top)
     try:
         with open(STATE_FILE, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False, indent=1)
@@ -235,7 +259,10 @@ async def load_gift_ids() -> None:
 
 def pick_gift(bank: float):
     """Случайный подарок по весам, но только из тех, на что хватает копилки."""
-    pool = [g for g in GIFTS if g[0] in gift_ids and g[1] <= bank]
+    now = time.time()
+    last_rare = state.get("last_rare", {})
+    pool = [g for g in GIFTS if g[0] in gift_ids and g[1] <= bank
+            and now - last_rare.get(g[0], 0) >= RARE_COOLDOWN_DAYS.get(g[0], 0) * 86400]
     if not pool:
         return None
     return random.choices(pool, weights=[g[2] for g in pool])[0]
@@ -269,8 +296,9 @@ def premiumize(text: str) -> str:
 
 
 def reset_day_if_needed() -> None:
-    if state["day"] != str(date.today()):
-        state["day"], state["day_count"], state["day_spent"] = str(date.today()), 0, 0
+    if state["day"] != today():
+        state["day"], state["day_count"], state["day_spent"] = today(), 0, 0
+        state["day_income"], state["day_msgs"] = 0, 0
         state["day_by_gift"] = {}
 
 
@@ -280,6 +308,27 @@ def user_can_win(user_id: int) -> bool:
         return False
     last = state["last_win"].get(str(user_id))
     return not (last and time.time() - last < USER_COOLDOWN_HOURS * 3600)
+
+
+last_alert = 0.0
+
+
+async def low_balance_alert(balance) -> None:
+    """Пишет тебе в Избранное (не чаще раза в час) и один раз — в чат."""
+    global last_alert
+    if time.time() - last_alert > 3600:
+        last_alert = time.time()
+        try:
+            await client.send_message("me", f"⚠️ giftbot: на балансе {balance} ⭐ — не хватает на подарки. Пополни «Мои звёзды».")
+        except Exception as e:
+            log.error("Не смог отправить предупреждение: %r", e)
+    if not state.get("paused_notice"):
+        state["paused_notice"] = True
+        save_state()
+        try:
+            await client.send_message(CHAT, PAUSE_TEXT)
+        except Exception as e:
+            log.error("Не смог написать о паузе в чат: %r", e)
 
 
 # ---------- обработка сообщений ----------
@@ -296,29 +345,50 @@ async def on_message(event):
 
     async with lock:
         # пополняем копилку с каждого платного сообщения
+        reset_day_if_needed()
         state["income"] += paid * YOUR_SHARE
         state["bank"] += paid * YOUR_SHARE * PAYOUT_RATIO
+        state["day_income"] = state.get("day_income", 0) + paid * YOUR_SHARE
+        state["day_msgs"] = state.get("day_msgs", 0) + 1
         save_state()
+        if state.get("manual_pause"):
+            log.info("💬 %s⭐ от %s — раздача на паузе (!старт чтобы включить)", paid, sender.first_name)
+            return
 
         state["since_win"] = state.get("since_win", 0) + 1
         guaranteed = state["since_win"] >= GUARANTEE_EVERY
+        log.info("💬 %s⭐ от %s | копилка %.1f ⭐ | без выигрыша %d/%d",
+                 paid, sender.first_name, state["bank"], state["since_win"], GUARANTEE_EVERY)
         if not guaranteed and random.random() > WIN_CHANCE:
             return
         if not user_can_win(sender.id):
+            log.info("Лимит подарков на сегодня — пропускаю")
             return
         gift = pick_gift(state["bank"])
         if gift is None:
-            return  # в копилке пока мало — ждём следующие сообщения
+            log.info("Выигрыш, но в копилке мало (%.1f ⭐) — ждём следующие сообщения", state["bank"])
+            return
         emoji, price, _, name = gift
 
         try:
-            if await get_balance() < price:
-                log.warning("На аккаунте мало звёзд — пропускаю")
+            balance = await get_balance()
+            if balance < price:
+                log.warning("Выигрыш, но на личном балансе %s ⭐ (нужно %s) — пропускаю", balance, price)
+                await low_balance_alert(balance)
                 return
             await send_gift(sender, emoji)
-        except RPCError as e:
-            log.error("Не удалось подарить %s: %s", sender.id, e)
+        except Exception as e:
+            log.error("Не удалось подарить %s (%s): %r", sender.first_name, sender.id, e)
             return
+        was_paused = state.get("paused_notice")
+        state["paused_notice"] = False
+        if was_paused:
+            try:
+                await client.send_message(CHAT, UNPAUSE_TEXT)
+            except Exception as e:
+                log.error("Не смог написать о возобновлении: %r", e)
+        if emoji in RARE_COOLDOWN_DAYS:
+            state.setdefault("last_rare", {})[emoji] = time.time()
 
         state["bank"] -= price
         state["spent"] += price
@@ -329,6 +399,10 @@ async def on_message(event):
         by_gift = state.setdefault("day_by_gift", {})
         by_gift[emoji] = by_gift.get(emoji, 0) + 1
         state["last_win"][str(sender.id)] = time.time()
+        w = state.setdefault("winners", {}).setdefault(str(sender.id), {"name": "", "count": 0, "stars": 0})
+        w["name"] = (sender.first_name or "")[:20]
+        w["count"] += 1
+        w["stars"] += price
         save_state()
         log.info("🎁 %s %s -> %s | копилка %.1f | доход %.0f, потрачено %d",
                  emoji, name, sender.first_name, state["bank"], state["income"], state["spent"])
@@ -359,12 +433,91 @@ async def on_stats(event):
         "📊 <b>Подарки сегодня</b>\n"
         f"🎁 Выдано: <b>{state['day_count']}</b> на <b>{state.get('day_spent', 0)} ⭐</b>\n"
         + "\n".join(lines) +
-        f"\n\n🏆 За всё время: <b>{state['gifts']}</b> подарков на <b>{state['spent']} ⭐</b>",
+        f"\n\n🏆 За всё время: <b>{state['gifts']}</b> подарков на <b>{state['spent']} ⭐</b>"
+        f"\n🎯 До гарантированного подарка: <b>{max(GUARANTEE_EVERY - state.get('since_win', 0), 0)}</b> сообщ.",
         parse_mode="html",
     )
 
 
-PREMIUM_ORDER = ["🎉", "🎁", "✅", "🚨", "🧸", "🌹", "🍾", "💎"]
+last_top_reply = 0.0
+
+
+@client.on(events.NewMessage(chats=CHAT))
+async def on_top(event):
+    """Команда /топ — самые везучие участники."""
+    global last_top_reply
+    text = (event.raw_text or "").strip().lower()
+    if not text.startswith(TOP_COMMANDS) or time.time() - last_top_reply < STATS_COOLDOWN_SEC:
+        return
+    last_top_reply = time.time()
+    top = sorted(state.get("winners", {}).values(), key=lambda w: w["count"], reverse=True)[:10]
+    if not top:
+        await event.reply("🏆 Пока никто не выигрывал — будь первым!")
+        return
+    medals = ["🥇", "🥈", "🥉"] + ["▫️"] * 7
+    lines = [f"{m} {w['name'] or 'аноним'} — {w['count']} подарк." for m, w in zip(medals, top)]
+    await event.reply("🏆 <b>Самые везучие</b>\n\n" + "\n".join(lines), parse_mode="html")
+
+
+def owner_report(title: str, balance) -> str:
+    reset_day_if_needed()
+    profit_day = state.get("day_income", 0) - state.get("day_spent", 0)
+    profit_all = state["income"] - state["spent"]
+    return (
+        f"{title}\n\n"
+        f"Сегодня: {state.get('day_msgs', 0)} платн. сообщ., доход {state.get('day_income', 0):.0f} ⭐, "
+        f"подарков {state['day_count']} на {state.get('day_spent', 0)} ⭐ → итог {profit_day:+.0f} ⭐\n"
+        f"Всего: доход {state['income']:.0f} ⭐, подарков {state['gifts']} на {state['spent']} ⭐ → итог {profit_all:+.0f} ⭐\n\n"
+        f"Личный баланс (на подарки): {balance} ⭐\n"
+        f"Копилка: {state['bank']:.1f} ⭐ | без выигрыша {state.get('since_win', 0)}/{GUARANTEE_EVERY}\n"
+        f"Раздача: {'⏸ на паузе' if state.get('manual_pause') else '▶️ включена'}"
+    )
+
+
+OWNER_HELP = (
+    "🤖 Команды giftbot (пиши сюда, в «Избранное»):\n"
+    "!статус — доход, расходы, прибыль, баланс\n"
+    "!пауза — остановить раздачу подарков\n"
+    "!старт — включить раздачу\n"
+    "!эмодзи + премиум-эмодзи — настроить эмодзи\n"
+    "В чате: /подарки — статистика, /топ — самые везучие"
+)
+
+
+@client.on(events.NewMessage(chats="me", outgoing=True))
+async def owner_commands(event):
+    cmd = (event.raw_text or "").strip().lower()
+    if cmd in ("!помощь", "!help", "!команды"):
+        await event.reply(OWNER_HELP)
+    elif cmd in ("!статус", "!status"):
+        await event.reply(owner_report("📊 Статус giftbot", await get_balance()))
+    elif cmd in ("!пауза", "!pause"):
+        state["manual_pause"] = True
+        save_state()
+        await save_cloud_state()
+        await event.reply("⏸ Раздача подарков на паузе. Доход и копилка продолжают считаться. !старт — включить.")
+    elif cmd in ("!старт", "!start"):
+        state["manual_pause"] = False
+        save_state()
+        await save_cloud_state()
+        await event.reply("▶️ Раздача подарков включена.")
+
+
+async def daily_report_loop() -> None:
+    """Каждый вечер присылает отчёт в «Избранное»."""
+    while True:
+        await asyncio.sleep(60)
+        now = datetime.now(TZ)
+        if now.hour == DAILY_REPORT_HOUR and state.get("report_day") != today():
+            state["report_day"] = today()
+            save_state()
+            try:
+                await client.send_message("me", owner_report(f"🌙 Отчёт за {today()}", await get_balance()))
+            except Exception as e:
+                log.error("Не смог отправить отчёт: %r", e)
+
+
+PREMIUM_ORDER = ["🎉", "🎁", "✅", "🚨", "🧸", "🌹", "🍾", "💎", "💝"]
 
 
 @client.on(events.NewMessage(chats="me", outgoing=True))
@@ -418,11 +571,16 @@ async def main():
     save_state()
     await save_cloud_state()
     asyncio.create_task(cloud_saver_loop())
+    asyncio.create_task(daily_report_loop())
 
     await load_gift_ids()
     me = await client.get_me()
-    log.info("Запущен как %s | баланс %s ⭐ | копилка %.1f ⭐",
-             me.first_name, await get_balance(), state["bank"])
+    log.info("Запущен как %s | баланс %s ⭐ | копилка %.1f ⭐ | подарков всего %s на %s ⭐",
+             me.first_name, await get_balance(), state["bank"], state["gifts"], state["spent"])
+    try:
+        await client.send_message("me", "✅ giftbot запущен. Напиши !помощь — список команд.")
+    except Exception:
+        pass
     await client.run_until_disconnected()
 
 
