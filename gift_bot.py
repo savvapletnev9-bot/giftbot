@@ -433,8 +433,7 @@ async def on_stats(event):
         "📊 <b>Подарки сегодня</b>\n"
         f"🎁 Выдано: <b>{state['day_count']}</b> на <b>{state.get('day_spent', 0)} ⭐</b>\n"
         + "\n".join(lines) +
-        f"\n\n🏆 За всё время: <b>{state['gifts']}</b> подарков на <b>{state['spent']} ⭐</b>"
-        f"\n🎯 До гарантированного подарка: <b>{max(GUARANTEE_EVERY - state.get('since_win', 0), 0)}</b> сообщ.",
+        f"\n\n🏆 За всё время: <b>{state['gifts']}</b> подарков на <b>{state['spent']} ⭐</b>",
         parse_mode="html",
     )
 
